@@ -1,4 +1,4 @@
-
+import numpy as np
 import argparse
 import copy
 import csv
@@ -60,19 +60,22 @@ class TrainPatches(Dataset):
         self.scale = scale
         self.patch = patch
         self.per_image = per_image
+        # decode every image ONCE and keep it in RAM (decoding 2K PNGs is the bottleneck)
+        print(f"Caching {len(self.files)} training images in RAM ...")
+        self.cache = [np.asarray(Image.open(f).convert("RGB")) for f in self.files]
 
     def __len__(self):
         return len(self.files) * self.per_image
 
     def __getitem__(self, idx):
-        hr = Image.open(self.files[idx % len(self.files)]).convert("RGB")
+        arr = self.cache[idx % len(self.files)]
         p, s = self.patch, self.scale
 
         # Crop the HR patch FIRST (aligned to the scale grid), then shrink only that patch.
-        # Much cheaper than resizing the whole ~2K image for every sample.
-        x = random.randint(0, max(0, (hr.width - p) // s)) * s
-        y = random.randint(0, max(0, (hr.height - p) // s)) * s
-        hr = hr.crop((x, y, x + p, y + p))
+        h, w = arr.shape[:2]
+        x = random.randint(0, max(0, (w - p) // s)) * s
+        y = random.randint(0, max(0, (h - p) // s)) * s
+        hr = Image.fromarray(arr[y:y + p, x:x + p])
         lr = hr.resize((p // s, p // s), BICUBIC)
 
         # Same augmentation for both (patches are square, so rot90 is safe)
@@ -184,6 +187,27 @@ class EfficientSR(nn.Module):
                                       align_corners=False)
         return finish(out, self.training)
 
+    
+class Block5(nn.Module):
+    """Same as Block, but with a 5x5 depthwise conv (wider receptive field)."""
+
+    def __init__(self, c):
+        super().__init__()
+        self.dw = nn.Conv2d(c, c, 5, padding=2, groups=c)
+        self.pw1 = nn.Conv2d(c, c, 1)
+        self.act = nn.PReLU(c)
+        self.pw2 = nn.Conv2d(c, c, 1)
+
+    def forward(self, x):
+        return x + self.pw2(self.act(self.pw1(self.dw(x))))
+
+
+class EfficientSR2(EfficientSR):
+    """EfficientSR with Block5 blocks. Everything else is identical."""
+
+    def __init__(self, scale, channels=48, blocks=6, skip=True):
+        super().__init__(scale, channels, blocks, skip)
+        self.blocks = nn.Sequential(*[Block5(channels) for _ in range(blocks)])
 
 def build_model(name, scale, channels=48, blocks=6, skip=True):
     if name == "espcn":
@@ -192,11 +216,14 @@ def build_model(name, scale, channels=48, blocks=6, skip=True):
         return FSRCNN(scale)
     if name == "efficient":
         return EfficientSR(scale, channels, blocks, skip)
+    if name == "efficient2":
+        return EfficientSR2(scale, channels, blocks, skip)
     raise ValueError(f"unknown model {name}")
 
 
 def ckpt_path(name, scale, channels, blocks, skip=True):
-    tag = f"efficient_c{channels}b{blocks}" + ("" if skip else "_noskip") if name == "efficient" else name
+    tag = f"{name}_c{channels}b{blocks}" + ("" if skip else "_noskip") if name in ("efficient", "efficient2") else name
+    
     return str(HERE / f"ckpt_{tag}_x{scale}.pth")
 
 
@@ -485,7 +512,7 @@ if __name__ == "__main__":
     sub = p.add_subparsers(dest="cmd", required=True)
 
     t = sub.add_parser("train")
-    t.add_argument("--model", choices=["espcn", "fsrcnn", "efficient"], required=True)
+    t.add_argument("--model", choices=["espcn", "fsrcnn", "efficient", "efficient2"], required=True)
     t.add_argument("--scale", type=int, choices=[2, 4], default=4)
     t.add_argument("--data", default=str(Path(__file__).resolve().parent / "sr_data"))
     t.add_argument("--epochs", type=int, default=30)
@@ -500,6 +527,7 @@ if __name__ == "__main__":
                    help="use only the first N validation images (faster on CPU)")
     t.add_argument("--fresh", action="store_true",
                    help="ignore any saved resume file and start from epoch 1")
+    
 
     b = sub.add_parser("benchmark")
     b.add_argument("--scale", type=int, choices=[2, 4], default=4)
@@ -513,6 +541,8 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1:                       # terminal: python sr_benchmark.py <command> ...
         args = p.parse_args()
+    
+
     else:                                       # F5 in VS Code: this default job (edit it freely)
         args = p.parse_args(["train", "--model", "fsrcnn", "--scale", "2",
                              "--epochs", "65", "--batch-size", "32",
